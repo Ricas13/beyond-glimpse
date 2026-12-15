@@ -1,16 +1,16 @@
 // Beyond Glimpse service worker: cache the tiny application shell only.
 // Catalogue API responses and media artwork deliberately stay out of Cache Storage.
 
-const CACHE_NAME = 'beyond-glimpse-shell-v22';
+const CACHE_NAME = 'beyond-glimpse-shell-v23';
 const SHELL_ASSETS = [
     '/manifest.json',
     '/offline.html',
-    '/large-library.js?v=9',
+    '/large-library.js?v=10',
     '/library-browse.js?v=5',
-    '/tv-episodes.js?v=2',
+    '/tv-episodes.js?v=3',
     '/startup-status.js?v=3',
-    '/jellyfin-ui.js?v=8',
-    '/jellyfin-ui.css?v=6'
+    '/jellyfin-ui.js?v=9',
+    '/jellyfin-ui.css?v=7'
 ];
 
 self.addEventListener('install', event => {
@@ -38,6 +38,8 @@ function isDynamicRequest(request) {
     return url.pathname.startsWith('/data/') ||
         url.pathname.startsWith('/api/') ||
         url.pathname.startsWith('/poster/') ||
+        url.pathname.startsWith('/poster-size/') ||
+        url.pathname.startsWith('/art/') ||
         url.pathname.startsWith('/channel-logo/');
 }
 

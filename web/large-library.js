@@ -3,9 +3,9 @@
 // static JSON compatibility path.
 
 (() => {
-    const PAGE_SIZE = window.innerWidth < 768 ? 48 : 96;
+    const PAGE_SIZE = window.innerWidth < 768 ? 36 : 60;
     const SEARCH_DEBOUNCE_MS = 180;
-    const PRELOAD_MARGIN = '1200px 0px';
+    const PRELOAD_MARGIN = '650px 0px';
     const originalLoadSource = typeof loadMedia === 'function' ? String(loadMedia) : '';
 
     let serverType = null;
@@ -101,6 +101,10 @@
         if (isApiMode()) return null;
         const plural = type === 'movies' ? 'movies' : 'tvshows';
         return `${dataBase}/backdrops/${plural}/${encodeURIComponent(item.id)}.jpg`;
+    }
+
+    function sizedPoster(url, width) {
+        return url.replace('/poster/', `/poster-size/${width}/`);
     }
 
     // A short-lived cache shares hover and click requests. Never evict an
@@ -285,13 +289,16 @@
         if (url) {
             const placeholder = document.createElement('div');
             placeholder.className = 'poster-placeholder';
-            const spinner = document.createElement('div');
-            spinner.className = 'loading-spinner';
-            placeholder.appendChild(spinner);
             const image = document.createElement('img');
             image.className = 'poster';
             image.alt = item.title || '';
             image.dataset.src = url;
+            image.decoding = 'async';
+            image.width = 160;
+            image.height = 240;
+            if (isApiMode()) {
+                image.dataset.srcset = [160, 320, 640].map(width => `${sizedPoster(url, width)} ${width}w`).join(', ');
+            }
             posterContainer.append(placeholder, image);
             imageObserver.observe(image);
         } else safeTextPlaceholder(posterContainer, item.title || '');
@@ -574,6 +581,7 @@
 
             const backdrop = document.querySelector('.modal-backdrop');
             backdrop.replaceChildren();
+            backdrop.classList.remove('bg-real-backdrop');
             backdrop.style.backgroundImage = 'none';
             const bUrl = legacyBackdropUrl(item, type);
             if (bUrl) backdrop.style.backgroundImage = `url("${bUrl}")`;
@@ -583,6 +591,18 @@
                 fallback.textContent = type === 'movies' ? 'Movie' : 'TV Show';
                 backdrop.appendChild(fallback);
             }
+        }
+        if (phase === 'detail' && isApiMode() && item.backdropTag) {
+            const backdrop = document.querySelector('.modal-backdrop');
+            const image = new Image();
+            const generation = modalOpenGeneration;
+            const url = `/art/backdrop/${encodeURIComponent(item.id)}/${encodeURIComponent(item.backdropTag)}.jpg`;
+            image.onload = () => {
+                if (generation !== modalOpenGeneration) return;
+                backdrop.classList.add('bg-real-backdrop');
+                backdrop.style.backgroundImage = `url("${url}")`;
+            };
+            image.src = url;
         }
 
         document.querySelector('.modal-title').textContent = item.title || '';

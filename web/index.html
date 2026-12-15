@@ -1679,6 +1679,11 @@
                         img.style.display = 'none';
                     };
 
+                    if (img.dataset.srcset) {
+                        img.loading = 'lazy';
+                        img.sizes = 'auto, (max-width: 768px) 108px, 144px';
+                        img.srcset = img.dataset.srcset;
+                    }
                     img.src = img.dataset.src;
                     imageObserver.unobserve(img);
                 }

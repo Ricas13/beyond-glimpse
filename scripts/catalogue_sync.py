@@ -5,6 +5,7 @@ import fcntl
 import hashlib
 import json
 import os
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -544,20 +545,51 @@ def incremental(client, connection):
     return changed
 
 
+def warm_recent_tv(connection, client):
+    """Warm newly added shows after publishing the lightweight catalogue."""
+    import catalogue_service as service
+    from catalogue_present_only import install_present_episode_policy
+
+    install_present_episode_policy()
+    service.ensure_tv_cache_schema(connection)
+    connection.commit()
+    recent = connection.execute("""
+        SELECT items.id FROM items
+        LEFT JOIN series_season_cache ON series_id=items.id
+        WHERE media_type='tvshow' AND series_id IS NULL
+            AND date_added >= ?
+        ORDER BY date_added DESC LIMIT 2
+    """, (int(time.time()) - 7 * 86400,)).fetchall()
+    if not recent:
+        return
+    worker = object.__new__(service.CatalogueHandler)
+    worker.jellyfin = JellyfinClient(url=client.url, token=client.token, timeout=5)
+    worker.send_json = lambda *args, **kwargs: None
+    with worker.jellyfin.session:
+        for row in recent:
+            worker.handle_episodes(row["id"], {"seasonId": ["initial"]})
+
+
 def run(mode):
     connection = open_db()
     try:
         client = JellyfinClient()
         if mode == "bootstrap":
-            return bootstrap(client, connection)
-        if mode == "incremental":
-            return incremental(client, connection)
-        if mode == "reconcile":
+            changed = bootstrap(client, connection)
+        elif mode == "incremental":
+            changed = incremental(client, connection)
+        elif mode == "reconcile":
             user_id = client.resolve_user_id(connection)
             libraries = client.eligible_libraries()
             generation = int(get_meta(connection, "current_generation", "0") or 0)
-            return reconcile(client, connection, user_id, libraries, generation)
-        raise ValueError(mode)
+            changed = reconcile(client, connection, user_id, libraries, generation)
+        else:
+            raise ValueError(mode)
+        try:
+            warm_recent_tv(connection, client)
+        except (requests.RequestException, RuntimeError, ValueError, sqlite3.Error) as exc:
+            print(f"TV cache warm-up skipped: {exc}", flush=True)
+        return changed
     except Exception as exc:
         try:
             set_sync_state(connection, "failed", sync_error=str(exc)[:1000])
