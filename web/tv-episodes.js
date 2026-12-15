@@ -14,6 +14,7 @@
     let seasonSelectionGeneration = 0;
     const MAX_CACHED_SERIES = 40;
     const MAX_CACHED_SEASONS = 100;
+    const REUSE_MS = 60_000;
 
     function boundPromiseCache(cache, maxSize) {
         while (cache.size > maxSize) cache.delete(cache.keys().next().value);
@@ -77,59 +78,12 @@
                 color: var(--muted-text, #aaa);
                 font-size: .9rem;
             }
-            .bg-episode-table-wrap {
-                overflow-x: auto;
-                border: 1px solid rgba(255,255,255,.08);
-                border-radius: 11px;
-                background: rgba(0,0,0,.12);
-            }
-            .bg-episode-table {
-                width: 100%;
-                border-collapse: collapse;
-                table-layout: fixed;
-                color: var(--light-text, #fff);
-                font-size: .86rem;
-            }
-            .bg-episode-table th {
-                padding: 9px 10px;
-                text-align: left;
-                color: var(--muted-text, #aaa);
-                font-size: .75rem;
-                font-weight: 650;
-                text-transform: uppercase;
-                letter-spacing: .035em;
-                border-bottom: 1px solid rgba(255,255,255,.08);
-            }
-            .bg-episode-table td {
-                padding: 10px;
-                vertical-align: top;
-                border-bottom: 1px solid rgba(255,255,255,.055);
-            }
-            .bg-episode-table tr:last-child td { border-bottom: 0; }
-            .bg-episode-number { width: 54px; color: var(--muted-text, #aaa); }
-            .bg-episode-date { width: 112px; color: var(--muted-text, #aaa); white-space: nowrap; }
-            .bg-episode-runtime { width: 76px; color: var(--muted-text, #aaa); white-space: nowrap; }
-            .bg-episode-name {
-                font-weight: 650;
-                line-height: 1.3;
-            }
             .bg-episode-overview {
-                margin-top: 4px;
                 color: var(--muted-text, #aaa);
-                font-size: .78rem;
-                line-height: 1.35;
                 display: -webkit-box;
                 -webkit-line-clamp: 2;
                 -webkit-box-orient: vertical;
                 overflow: hidden;
-            }
-            @media (max-width: 680px) {
-                .bg-episode-date,
-                .bg-episode-runtime { display: none; }
-                .bg-episode-number { width: 44px; }
-                .bg-episode-table { font-size: .82rem; }
-                .bg-episode-table th,
-                .bg-episode-table td { padding: 9px 8px; }
             }
         `;
         document.head.appendChild(style);
@@ -195,15 +149,14 @@
 
     function loadSeasons(seriesId) {
         if (!seasonPromises.has(seriesId)) {
-            seasonPromises.set(seriesId, fetch(`/api/item/${encodeURIComponent(seriesId)}/seasons`, { cache: 'no-store' })
+            const request = loadEpisodes(seriesId, 'initial').catch(() =>
+                fetch(`/api/item/${encodeURIComponent(seriesId)}/seasons`)
                 .then(response => {
                     if (!response.ok) throw new Error(`seasons HTTP ${response.status}`);
                     return response.json();
-                })
-                .catch(error => {
-                    seasonPromises.delete(seriesId);
-                    throw error;
                 }));
+            seasonPromises.set(seriesId, request);
+            expire(seasonPromises, seriesId, request);
         }
         boundPromiseCache(seasonPromises, MAX_CACHED_SERIES);
         return seasonPromises.get(seriesId);
@@ -215,16 +168,11 @@
             seasons[0];
     }
 
-    // Start fetching seasons and the first season's episodes as soon as the poster
-    // is clicked, in parallel with the details request, instead of waiting for it.
-    function prefetchSeries(seriesId) {
-        loadSeasons(seriesId)
-            .then(payload => {
-                const seasons = Array.isArray(payload.seasons) ? payload.seasons : [];
-                const initial = initialSeason(seasons);
-                if (initial) loadEpisodes(seriesId, initial.id).catch(() => {});
-            })
-            .catch(() => {});
+    function expire(cache, key, request) {
+        const remove = () => {
+            if (cache.get(key) === request) cache.delete(key);
+        };
+        request.then(() => setTimeout(remove, REUSE_MS), remove);
     }
 
     function setEpisodeCount(count) {
@@ -237,82 +185,63 @@
         const key = `${seriesId}:${seasonId}`;
         if (!episodePromises.has(key)) {
             const url = `/api/item/${encodeURIComponent(seriesId)}/episodes?seasonId=${encodeURIComponent(seasonId)}`;
-            episodePromises.set(key, fetch(url, { cache: 'no-store' })
+            const request = fetch(url)
                 .then(response => {
                     if (!response.ok) throw new Error(`episodes HTTP ${response.status}`);
                     return response.json();
-                })
-                .catch(error => {
-                    episodePromises.delete(key);
-                    throw error;
-                }));
+                });
+            episodePromises.set(key, request);
+            expire(episodePromises, key, request);
         }
         boundPromiseCache(episodePromises, MAX_CACHED_SEASONS);
         return episodePromises.get(key);
     }
 
-    function renderEpisodes(container, episodes) {
-        container.replaceChildren();
+    function renderEpisodes(container, seriesId, seasonId, episodes) {
         if (!episodes.length) {
             status(container, 'No episodes found for this season.');
             return;
         }
-
-        const wrap = document.createElement('div');
-        wrap.className = 'bg-episode-table-wrap';
-        const table = document.createElement('table');
-        table.className = 'bg-episode-table';
-
-        const thead = document.createElement('thead');
-        const headRow = document.createElement('tr');
-        for (const [label, className] of [
-            ['#', 'bg-episode-number'],
-            ['Episode', ''],
-            ['Air date', 'bg-episode-date'],
-            ['Runtime', 'bg-episode-runtime'],
-        ]) {
-            const th = document.createElement('th');
-            th.textContent = label;
-            if (className) th.className = className;
-            headRow.appendChild(th);
-        }
-        thead.appendChild(headRow);
-
-        const tbody = document.createElement('tbody');
+        const list = document.createElement('ul');
+        list.className = 'bg-episode-list';
         for (const episode of episodes) {
-            const row = document.createElement('tr');
-
-            const number = document.createElement('td');
-            number.className = 'bg-episode-number';
-            number.textContent = episode.episodeNumber == null ? '—' : String(episode.episodeNumber);
-
-            const main = document.createElement('td');
-            const name = document.createElement('div');
-            name.className = 'bg-episode-name';
-            name.textContent = episode.name || `Episode ${episode.episodeNumber || ''}`.trim();
-            main.appendChild(name);
+            const card = document.createElement('li');
+            card.className = 'bg-episode-card';
+            const thumbnail = document.createElement('div');
+            thumbnail.className = 'bg-episode-thumb';
+            if (episode.episodeNumber != null) thumbnail.textContent = `E${episode.episodeNumber}`;
+            if (/^[A-Za-z0-9._~-]{1,256}$/.test(episode.imageTag || '')) {
+                const image = document.createElement('img');
+                image.alt = '';
+                image.width = 320;
+                image.height = 180;
+                image.loading = 'lazy';
+                image.decoding = 'async';
+                image.addEventListener('error', () => image.remove(), { once: true });
+                const parts = [seriesId, seasonId, episode.id, episode.imageTag].map(encodeURIComponent);
+                image.src = `/art/episode/${parts.join('/')}.jpg`;
+                thumbnail.appendChild(image);
+            }
+            const info = document.createElement('div');
+            info.className = 'bg-episode-info';
+            const title = document.createElement('div');
+            title.className = 'bg-episode-name';
+            title.textContent = episode.name || 'Untitled episode';
+            const meta = document.createElement('div');
+            meta.className = 'bg-episode-meta';
+            meta.textContent = [episode.episodeNumber == null ? '' : `Episode ${episode.episodeNumber}`,
+                formatRuntime(episode.runtime), formatAirDate(episode.airDate)].filter(Boolean).join(' · ');
+            info.append(title, meta);
             if (episode.overview) {
                 const overview = document.createElement('div');
                 overview.className = 'bg-episode-overview';
                 overview.textContent = episode.overview;
-                main.appendChild(overview);
+                info.appendChild(overview);
             }
-
-            const airDate = document.createElement('td');
-            airDate.className = 'bg-episode-date';
-            airDate.textContent = formatAirDate(episode.airDate);
-
-            const runtime = document.createElement('td');
-            runtime.className = 'bg-episode-runtime';
-            runtime.textContent = formatRuntime(episode.runtime);
-
-            row.append(number, main, airDate, runtime);
-            tbody.appendChild(row);
+            card.append(thumbnail, info);
+            list.appendChild(card);
         }
-
-        table.append(thead, tbody);
-        wrap.appendChild(table);
-        container.appendChild(wrap);
+        container.replaceChildren(list);
     }
 
     async function selectSeason(seriesId, season, tabs, content, generation) {
@@ -322,18 +251,24 @@
             button.setAttribute('aria-selected', button.dataset.seasonId === season.id ? 'true' : 'false');
         }
         setEpisodeCount(null);
-        status(content, `Loading ${season.name || 'season'}…`);
+        if (!episodePromises.has(`${seriesId}:${season.id}`)) showSkeleton(content, `Loading ${season.name || 'season'}…`);
         try {
             const payload = await loadEpisodes(seriesId, season.id);
             if (generation !== modalGeneration || selectionGeneration !== seasonSelectionGeneration) return;
             const episodes = Array.isArray(payload.episodes) ? payload.episodes : [];
-            renderEpisodes(content, episodes);
+            renderEpisodes(content, seriesId, season.id, episodes);
             setEpisodeCount(episodes.length);
         } catch (error) {
             if (generation !== modalGeneration || selectionGeneration !== seasonSelectionGeneration) return;
             console.warn('Could not load TV episodes:', error);
             status(content, 'Episodes are temporarily unavailable.');
         }
+    }
+
+    function showSkeleton(container, label) {
+        status(container, label);
+        container.firstChild.classList.add('bg-episode-skeleton');
+        container.firstChild.setAttribute('role', 'status');
     }
 
     async function renderSeriesBrowser(seriesId, generation) {
@@ -343,7 +278,7 @@
         const tabs = section.querySelector('.bg-season-tabs');
         const content = section.querySelector('.bg-episode-content');
         tabs.replaceChildren();
-        status(content, 'Loading seasons…');
+        showSkeleton(content, 'Loading episodes…');
 
         try {
             const payload = await loadSeasons(seriesId);
@@ -366,7 +301,14 @@
                 tabs.appendChild(button);
             }
 
-            const initial = initialSeason(seasons);
+            const initial = seasons.find(season => season.id === payload.seasonId) || initialSeason(seasons);
+            if (Array.isArray(payload.episodes)) {
+                const key = `${seriesId}:${initial.id}`;
+                const request = Promise.resolve(payload);
+                episodePromises.set(key, request);
+                boundPromiseCache(episodePromises, MAX_CACHED_SEASONS);
+                expire(episodePromises, key, request);
+            }
             await selectSeason(seriesId, initial, tabs, content, generation);
         } catch (error) {
             if (generation !== modalGeneration) return;
@@ -377,7 +319,7 @@
 
     openModal = async function beyondGlimpseOpenModalWithEpisodes(item, type) {
         const generation = ++modalGeneration;
-        if (type === 'tvshows' && item && item.id) prefetchSeries(String(item.id));
+        if (type === 'tvshows' && item && item.id) loadSeasons(String(item.id)).catch(() => {});
         await originalOpenModal(item, type);
         if (generation !== modalGeneration) return;
         if (type !== 'tvshows' || !item || !item.id) {

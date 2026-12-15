@@ -51,8 +51,8 @@ class JellyfinUiAssetTests(unittest.TestCase):
 
     def test_service_worker_precaches_the_assets(self):
         sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("/jellyfin-ui.js?v=8", sw)
-        self.assertIn("/jellyfin-ui.css?v=6", sw)
+        self.assertIn("/jellyfin-ui.js?v=9", sw)
+        self.assertIn("/jellyfin-ui.css?v=7", sw)
 
     def test_sort_query_honours_the_selected_direction(self):
         runtime = (ROOT / "web" / "large-library.js").read_text(encoding="utf-8")

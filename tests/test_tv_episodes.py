@@ -140,6 +140,27 @@ class TvEpisodeTests(unittest.TestCase):
             self.assertEqual(status, 404)
             self.assertEqual(payload["error"], "season not found for series")
 
+    def test_initial_response_reuses_full_episode_query_as_availability_probe(self):
+        path = self.make_db()
+        client = FakeChildrenClient()
+        handler = self.make_handler(client)
+        with patch.dict(os.environ, {"CATALOGUE_DB": str(path)}):
+            status, payload = handler.handle_episodes("series-1", {"seasonId": ["initial"]})
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["seasonId"], "season-1")
+            self.assertEqual(len(payload["seasons"]), 3)
+            self.assertEqual(len(payload["episodes"]), 2)
+            self.assertEqual(sum(params["ParentId"] == "season-1" for _, params in client.calls), 1)
+
+            with core.open_db(path) as connection:
+                connection.execute("UPDATE series_season_cache SET fetched_at=0")
+                connection.execute("UPDATE season_episode_cache SET fetched_at=0")
+            calls = len(client.calls)
+            status, payload = handler.handle_episodes("series-1", {"seasonId": ["initial"]})
+            self.assertEqual(status, 200)
+            self.assertTrue(payload["stale"])
+            self.assertEqual(len(client.calls), calls)
+
     def test_episode_cache_tables_are_persistent_sqlite_state(self):
         path = self.make_db()
         connection = core.open_db(path)

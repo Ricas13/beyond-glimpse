@@ -256,6 +256,7 @@ def detail_from_api(item, media_type):
         "actors": actors,
         "contentRating": item.get("OfficialRating", ""),
         "originallyAvailableAt": item.get("PremiereDate", ""),
+        "backdropTag": (item.get("BackdropImageTags") or [""])[0],
     }
     if media_type == "movie":
         result["duration"] = int(item.get("RunTimeTicks") or 0) // 10000
@@ -406,16 +407,18 @@ class JellyfinClient:
             "Fields": DETAIL_FIELDS,
             "EnableTotalRecordCount": "false",
             "EnableUserData": "false",
-            "EnableImages": "false",
+            "EnableImages": "true",
+            "EnableImageTypes": "Backdrop",
+            "ImageTypeLimit": 1,
             "Limit": 1,
         }
         data = self.get_json("/Items", params=params)
         items = data.get("Items") or []
         return items[0] if items else None
 
-    def fetch_poster(self, item_id, tag, max_width, quality, image_format="jpg"):
+    def fetch_poster(self, item_id, tag, max_width, quality, image_format="jpg", *, image_type="Primary"):
         response = self.session.get(
-            f"{self.url}/Items/{item_id}/Images/Primary",
+            f"{self.url}/Items/{item_id}/Images/{image_type}",
             stream=True,
             params={
                 "tag": tag,

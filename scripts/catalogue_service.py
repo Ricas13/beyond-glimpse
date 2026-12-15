@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 
+import hashlib
 import json
 import os
 import re
@@ -117,10 +118,11 @@ def episode_from_api(item):
         "runtime": runtime_ticks // 10000,
         "airDate": str(item.get("PremiereDate") or ""),
         "overview": str(item.get("Overview") or ""),
+        "imageTag": str((item.get("ImageTags") or {}).get("Primary") or ""),
     }
 
 
-def present_season_ids(client, user_id, season_ids, workers=8):
+def present_season_ids(client, user_id, season_ids, workers=8, *, first_season=None, first_episodes=None):
     """Which of ``season_ids`` hold at least one present episode.
 
     Each season gets a tiny parallel probe (a handful of rows) instead of
@@ -152,6 +154,13 @@ def present_season_ids(client, user_id, season_ids, workers=8):
 
     def probe(season_id):
         local = probe_client()
+        if season_id == first_season:
+            try:
+                episodes = read_episodes(local, user_id, season_id)
+                first_episodes.extend(episodes)
+                return season_id, bool(episodes)
+            except (requests.RequestException, ValueError, TypeError, AttributeError):
+                return season_id, True
         offset = 0
         # With an older Jellyfin build, ExcludeLocationTypes can be ignored.
         # Check further small pages when the first five are only placeholders.
@@ -211,6 +220,41 @@ def season_sort_key(season):
 def episode_sort_key(episode):
     number = episode.get("episodeNumber")
     return (number is None, number if number is not None else 99_999, episode.get("name", "").casefold())
+
+
+def initial_season(seasons):
+    first = next((season for season in seasons if season["indexNumber"] == 1), None)
+    return first or next((season for season in seasons if (season["indexNumber"] or 0) > 0), seasons[0])
+
+
+def read_episodes(client, user_id, season_id):
+    data = client.get_json("/Items", params={
+        "ParentId": season_id,
+        "Recursive": "false",
+        "IncludeItemTypes": "Episode",
+        "Fields": "Overview,RunTimeTicks,PremiereDate,LocationType",
+        "EnableTotalRecordCount": "false",
+        "EnableUserData": "false",
+        "EnableImages": "true",
+        "EnableImageTypes": "Primary",
+        "ImageTypeLimit": 1,
+        "UserId": user_id,
+    })
+    items = data.get("Items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        raise requests.RequestException("Jellyfin returned an invalid episode list")
+    episodes = [episode for item in items if isinstance(item, dict) and (episode := episode_from_api(item)) is not None]
+    return sorted(episodes, key=episode_sort_key)
+
+
+def cache_episodes(connection, series_id, season_id, episodes, now):
+    payload = {"seriesId": series_id, "seasonId": season_id, "episodes": episodes}
+    connection.execute("""
+        INSERT INTO season_episode_cache(season_id,series_id,payload_json,fetched_at) VALUES(?,?,?,?)
+        ON CONFLICT(season_id) DO UPDATE SET series_id=excluded.series_id,
+            payload_json=excluded.payload_json, fetched_at=excluded.fetched_at
+    """, (season_id, series_id, json.dumps(payload, ensure_ascii=False, separators=(",", ":")), now))
+    return payload
 
 
 def ensure_tv_cache_schema(connection):
@@ -275,13 +319,26 @@ class CatalogueHandler(BaseHTTPRequestHandler):
     library_cache = {"fetched_at": 0, "items": []}
     channel_cache = {"fetched_at": 0, "channels": [], "available": False}
     channel_lock = threading.Lock()
+    tv_refresh_lock = threading.Lock()
+    tv_refresh_jobs = set()
 
     def log_message(self, fmt, *args):
         print(f"catalogue-api: {self.address_string()} - {fmt % args}", flush=True)
 
     def send_json(self, status, payload, *, cache_control="no-store"):
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        etag = None
+        if status == 200 and cache_control.startswith("private"):
+            etag = '"' + hashlib.sha256(body).hexdigest() + '"'
+            if etag in [value.strip() for value in self.headers.get("If-None-Match", "").split(",")]:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_control)
+                self.end_headers()
+                return
         self.send_response(status)
+        if etag:
+            self.send_header("ETag", etag)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", cache_control)
@@ -324,6 +381,14 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                 return self.handle_item(suffix)
             if parsed.path.startswith("/internal/channel-logo/"):
                 return self.handle_channel_logo(parsed.path)
+            if parsed.path.startswith("/internal/art/"):
+                return self.handle_art(parsed.path)
+            if parsed.path.startswith("/internal/poster-size/"):
+                match = re.fullmatch(r"/internal/poster-size/(160|320|640)/([A-Za-z0-9-]+)/([A-Za-z0-9._~-]+)\.jpg", parsed.path)
+                if not match:
+                    return self.send_json(404, {"error": "poster not found"})
+                width, item_id, tag = match.groups()
+                return self.handle_poster(f"/internal/poster/{item_id}/{tag}.jpg", int(width))
             if parsed.path.startswith("/internal/poster/"):
                 return self.handle_poster(parsed.path)
             return self.send_json(404, {"error": "not found"})
@@ -600,7 +665,35 @@ class CatalogueHandler(BaseHTTPRequestHandler):
             (series_id,),
         ).fetchone()
 
-    def fetch_seasons_payload(self, connection, series_id):
+    def queue_tv_refresh(self, series_id, season_id=None):
+        if not isinstance(self.jellyfin, JellyfinClient):
+            return
+        key = (series_id, season_id)
+        with self.tv_refresh_lock:
+            if key in self.tv_refresh_jobs or len(self.tv_refresh_jobs) >= 2:
+                return
+            self.tv_refresh_jobs.add(key)
+
+        def refresh():
+            try:
+                worker = object.__new__(CatalogueHandler)
+                worker.jellyfin = JellyfinClient(url=self.jellyfin.url, token=self.jellyfin.token,
+                                                 timeout=self.jellyfin.timeout)
+                with worker.jellyfin.session:
+                    worker.send_json = lambda *args, **kwargs: None
+                    if season_id:
+                        worker.handle_episodes(series_id, {"seasonId": [season_id]}, refresh=True)
+                    else:
+                        worker.handle_seasons(series_id, refresh=True)
+            except (requests.RequestException, RuntimeError, ValueError) as exc:
+                print(f"catalogue-api TV refresh failed: {exc}", flush=True)
+            finally:
+                with self.tv_refresh_lock:
+                    self.tv_refresh_jobs.discard(key)
+
+        threading.Thread(target=refresh, daemon=True).start()
+
+    def fetch_seasons_payload(self, connection, series_id, *, refresh=False, include_initial=False):
         cached = connection.execute(
             "SELECT payload_json,fetched_at FROM series_season_cache WHERE series_id=?",
             (series_id,),
@@ -610,6 +703,9 @@ class CatalogueHandler(BaseHTTPRequestHandler):
             return json.loads(cached["payload_json"]), True, False
 
         stale = json.loads(cached["payload_json"]) if cached else None
+        if stale is not None and not refresh:
+            self.queue_tv_refresh(series_id)
+            return stale, True, True
         if self.jellyfin is None:
             if stale is not None:
                 return stale, True, True
@@ -634,9 +730,14 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                 parsed = season_from_api(item)
                 if parsed is not None:
                     seasons.append(parsed)
-            present = present_season_ids(self.jellyfin, user_id, [season["id"] for season in seasons])
-            seasons = [season for season in seasons if season["id"] in present]
             seasons.sort(key=season_sort_key)
+            first = initial_season(seasons)["id"] if include_initial and seasons else None
+            first_episodes = []
+            present = present_season_ids(self.jellyfin, user_id, [season["id"] for season in seasons],
+                                         first_season=first, first_episodes=first_episodes)
+            seasons = [season for season in seasons if season["id"] in present]
+            if first_episodes:
+                cache_episodes(connection, series_id, first, first_episodes, now)
             payload = {"seriesId": series_id, "seasons": seasons}
             connection.execute(
                 """
@@ -654,13 +755,13 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                 return stale, True, True
             raise
 
-    def handle_seasons(self, series_id):
+    def handle_seasons(self, series_id, *, refresh=False):
         connection = open_db(initialize=False)
         try:
             if self.series_row(connection, series_id) is None:
                 return self.send_json(404, {"error": "series not found"})
             try:
-                payload, cached, stale = self.fetch_seasons_payload(connection, series_id)
+                payload, cached, stale = self.fetch_seasons_payload(connection, series_id, refresh=refresh)
             except RuntimeError:
                 return self.send_json(503, {"error": "Jellyfin is not configured"})
             result = dict(payload)
@@ -671,8 +772,9 @@ class CatalogueHandler(BaseHTTPRequestHandler):
         finally:
             connection.close()
 
-    def handle_episodes(self, series_id, query):
+    def handle_episodes(self, series_id, query, *, refresh=False):
         season_id = ((query.get("seasonId") or [""])[0] or "").strip()
+        initial = season_id == "initial"
         if not season_id or len(season_id) > 128:
             return self.send_json(400, {"error": "seasonId is required"})
 
@@ -682,12 +784,16 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                 return self.send_json(404, {"error": "series not found"})
 
             try:
-                seasons_payload, _, _ = self.fetch_seasons_payload(connection, series_id)
+                seasons_payload, _, _ = self.fetch_seasons_payload(connection, series_id, include_initial=initial)
             except RuntimeError:
                 return self.send_json(503, {"error": "Jellyfin is not configured"})
-            allowed_seasons = {
-                str(season.get("id") or "") for season in seasons_payload.get("seasons") or []
-            }
+            seasons = seasons_payload.get("seasons") or []
+            if initial:
+                if not seasons:
+                    return self.send_json(200, {"seasons": [], "episodes": []},
+                                          cache_control="private, max-age=60")
+                season_id = initial_season(seasons)["id"]
+            allowed_seasons = {season["id"] for season in seasons}
             if season_id not in allowed_seasons:
                 return self.send_json(404, {"error": "season not found for series"})
 
@@ -699,69 +805,36 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                 (season_id, series_id),
             ).fetchone()
             now = int(time.time())
-            if cached and now - int(cached["fetched_at"]) < EPISODE_CACHE_TTL_SECONDS:
+            def respond(payload, cached, stale=False):
+                result = dict(payload, cached=cached)
+                if initial:
+                    result["seasons"] = seasons
+                if stale:
+                    result["stale"] = True
+                return self.send_json(200, result, cache_control="private, max-age=60")
+
+            fresh = cached and now - int(cached["fetched_at"]) < EPISODE_CACHE_TTL_SECONDS
+            if fresh or (cached and not refresh):
                 payload = json.loads(cached["payload_json"])
-                payload["cached"] = True
-                return self.send_json(200, payload, cache_control="private, max-age=60")
+                if not fresh:
+                    self.queue_tv_refresh(series_id, season_id)
+                return respond(payload, True, not fresh)
 
             stale = json.loads(cached["payload_json"]) if cached else None
             if self.jellyfin is None:
                 if stale is not None:
-                    stale["cached"] = True
-                    stale["stale"] = True
-                    return self.send_json(200, stale)
+                    return respond(stale, True, True)
                 return self.send_json(503, {"error": "Jellyfin is not configured"})
 
             try:
                 user_id = self.jellyfin.resolve_user_id(connection)
-                data = self.jellyfin.get_json(
-                    "/Items",
-                    params={
-                        "ParentId": season_id,
-                        "Recursive": "false",
-                        "IncludeItemTypes": "Episode",
-                        "Fields": "Overview,RunTimeTicks,PremiereDate",
-                        "EnableTotalRecordCount": "false",
-                        "EnableUserData": "false",
-                        "EnableImages": "false",
-                        "UserId": user_id,
-                    },
-                )
-                episodes = []
-                for item in data.get("Items") or []:
-                    parsed = episode_from_api(item)
-                    if parsed is not None:
-                        episodes.append(parsed)
-                episodes.sort(key=episode_sort_key)
-                payload = {
-                    "seriesId": series_id,
-                    "seasonId": season_id,
-                    "episodes": episodes,
-                }
-                connection.execute(
-                    """
-                    INSERT INTO season_episode_cache(season_id,series_id,payload_json,fetched_at)
-                    VALUES(?,?,?,?)
-                    ON CONFLICT(season_id) DO UPDATE SET
-                        series_id=excluded.series_id,
-                        payload_json=excluded.payload_json,
-                        fetched_at=excluded.fetched_at
-                    """,
-                    (
-                        season_id,
-                        series_id,
-                        json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
-                        now,
-                    ),
-                )
+                episodes = read_episodes(self.jellyfin, user_id, season_id)
+                payload = cache_episodes(connection, series_id, season_id, episodes, now)
                 connection.commit()
-                payload["cached"] = False
-                return self.send_json(200, payload, cache_control="private, max-age=60")
+                return respond(payload, False)
             except requests.RequestException:
                 if stale is not None:
-                    stale["cached"] = True
-                    stale["stale"] = True
-                    return self.send_json(200, stale)
+                    return respond(stale, True, True)
                 raise
         finally:
             connection.close()
@@ -910,7 +983,44 @@ class CatalogueHandler(BaseHTTPRequestHandler):
             return self.send_json(502, {"error": "unsupported channel logo format"})
         return self.send_bytes(200, body, safe_type)
 
-    def handle_poster(self, path):
+    def handle_art(self, path):
+        episode = re.fullmatch(r"/internal/art/episode/([A-Za-z0-9-]{1,128})/([A-Za-z0-9-]{1,128})/([A-Za-z0-9-]{1,128})/([A-Za-z0-9._~-]{1,256})\.jpg", path)
+        backdrop = re.fullmatch(r"/internal/art/backdrop/([A-Za-z0-9-]{1,128})/([A-Za-z0-9._~-]{1,256})\.jpg", path)
+        allowed = False
+        connection = open_db(readonly=True)
+        try:
+            if episode:
+                series_id, season_id, item_id, tag = episode.groups()
+                row = connection.execute("""
+                    SELECT payload_json FROM season_episode_cache JOIN items ON items.id=series_id
+                    WHERE series_id=? AND season_id=?
+                """, (series_id, season_id)).fetchone()
+                allowed = row and any(
+                    item["id"] == item_id and item.get("imageTag") == tag
+                    for item in json.loads(row["payload_json"])["episodes"]
+                )
+            elif backdrop:
+                item_id, tag = backdrop.groups()
+                row = connection.execute("""
+                    SELECT detail_json FROM item_details JOIN items ON items.id=item_id WHERE item_id=?
+                """, (item_id,)).fetchone()
+                allowed = row and json.loads(row["detail_json"]).get("backdropTag") == tag
+        finally:
+            connection.close()
+        if not allowed or self.jellyfin is None:
+            return self.send_json(404, {"error": "artwork not found"})
+        try:
+            body, content_type = self.jellyfin.fetch_poster(
+                item_id, tag, 960 if backdrop else 320, POSTER_QUALITY,
+                image_type="Backdrop/0" if backdrop else "Primary",
+            )
+        except requests.RequestException:
+            return self.send_json(502, {"error": "artwork upstream unavailable"})
+        if content_type.split(";")[0].lower() not in {"image/jpeg", "image/png", "image/webp", "image/avif"}:
+            return self.send_json(502, {"error": "unsupported artwork format"})
+        return self.send_bytes(200, body, content_type)
+
+    def handle_poster(self, path, width=None):
         suffix = path[len("/internal/poster/"):]
         if not suffix.endswith(".jpg") or "/" not in suffix:
             return self.send_json(404, {"error": "poster not found"})
@@ -930,7 +1040,7 @@ class CatalogueHandler(BaseHTTPRequestHandler):
         if self.jellyfin is None:
             return self.send_json(503, {"error": "Jellyfin is not configured"})
         try:
-            body, content_type = self.jellyfin.fetch_poster(item_id, tag, POSTER_WIDTH, POSTER_QUALITY)
+            body, content_type = self.jellyfin.fetch_poster(item_id, tag, width or POSTER_WIDTH, POSTER_QUALITY)
         except requests.RequestException:
             return self.send_json(502, {"error": "poster upstream unavailable"})
         return self.send_bytes(200, body, content_type)

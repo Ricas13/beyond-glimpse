@@ -17,6 +17,9 @@
     ];
 
     let drawer = null;
+    let drawerToggle = null;
+    const wideLayout = matchMedia('(min-width: 1100px)');
+    let drawerPreference;
     let pageTitle = null;
     let livePanel = null;
     const live = { open: false, query: '', offset: 0, hasMore: false, loading: false, total: 0, generation: 0, observer: null, controller: null, progressTimer: null, searchTimer: null };
@@ -55,11 +58,6 @@
         return window.__beyondGlimpseLibraryState || { selected: {}, libraryLists: {} };
     }
 
-    function brandName() {
-        const heading = document.querySelector('.header h1');
-        return (heading && heading.textContent.trim()) || 'Beyond Glimpse';
-    }
-
     function navItem(iconClass, label, count, onClick, key) {
         const button = el('button', 'jf-nav-item');
         button.type = 'button';
@@ -77,22 +75,42 @@
 
     function buildDrawer() {
         drawer = el('nav', 'jf-drawer');
+        drawer.id = 'bg-navigation';
         drawer.setAttribute('aria-label', 'Main navigation');
-
-        const brand = el('div', 'jf-drawer-brand');
-        const logo = document.querySelector('.header .logo-icon img');
-        if (logo) {
-            const image = document.createElement('img');
-            image.src = logo.getAttribute('src');
-            image.alt = '';
-            brand.appendChild(image);
-        }
-        brand.appendChild(el('span', '', brandName()));
-
         const scroll = el('div', 'jf-drawer-scroll');
-        drawer.append(brand, scroll);
+        drawer.append(scroll);
         document.body.appendChild(drawer);
+        drawerToggle = el('button', 'jf-drawer-toggle', '☰');
+        drawerToggle.type = 'button';
+        drawerToggle.setAttribute('aria-label', 'Toggle navigation');
+        drawerToggle.setAttribute('aria-controls', drawer.id);
+        document.querySelector('.header-content').prepend(drawerToggle);
+        try { drawerPreference = localStorage.getItem('bg-drawer'); } catch {}
+        setDrawer(wideLayout.matches && drawerPreference !== 'closed');
+        drawerToggle.addEventListener('click', () => {
+            const open = drawerToggle.getAttribute('aria-expanded') !== 'true';
+            setDrawer(open);
+            if (wideLayout.matches) {
+                drawerPreference = open ? 'open' : 'closed';
+                try { localStorage.setItem('bg-drawer', drawerPreference); } catch {}
+            }
+        });
+        wideLayout.addEventListener('change', () => setDrawer(wideLayout.matches && drawerPreference !== 'closed'));
+        document.addEventListener('click', event => {
+            if (!wideLayout.matches && !drawer.contains(event.target) && !drawerToggle.contains(event.target)) setDrawer(false);
+        });
+        document.addEventListener('keydown', event => {
+            if (event.key === 'Escape' && drawer.contains(document.activeElement)) {
+                setDrawer(false);
+                drawerToggle.focus();
+            }
+        });
         renderDrawer();
+    }
+
+    function setDrawer(open) {
+        document.documentElement.classList.toggle('bg-drawer-open', open);
+        drawerToggle.setAttribute('aria-expanded', String(open));
     }
 
     function renderDrawer() {
@@ -105,9 +123,20 @@
         // Navigation is always available in the Jellyfin skin. If Jellyfin
         // has no accessible channels, opening the guide explains that state
         // instead of silently removing the entry from the drawer.
-        const channelItem = navItem('jf-ico-live', 'Channels', null, openLive, 'live');
+        const channelItem = navItem('jf-ico-live', 'Channels', null, () => {
+            openLive();
+            if (!wideLayout.matches) setDrawer(false);
+        }, 'live');
         channelItem.classList.toggle('active', live.open);
         scroll.appendChild(channelItem);
+        for (const entry of TYPES) {
+            const item = navItem(entry.icon, entry.label, null, () => {
+                window.__beyondGlimpseSelectLibrary(entry.type, '', '');
+                if (!wideLayout.matches) setDrawer(false);
+            }, entry.tab);
+            item.classList.toggle('active', !live.open && current === entry.tab && !state.selected[entry.type]);
+            scroll.appendChild(item);
+        }
 
         const libraries = TYPES.flatMap(entry =>
             (state.libraryLists[entry.type] || []).map(library => ({ ...library, entry })))
@@ -126,6 +155,7 @@
                             isSelected ? '' : library.name
                         );
                     }
+                    if (!wideLayout.matches) setDrawer(false);
                 }, `lib-${library.id}`);
                 item.classList.toggle('active', isSelected);
                 if (isSelected) item.title = `Show all ${library.entry.label.toLowerCase()}`;
@@ -198,10 +228,10 @@
     }
 
     function buildTitle() {
-        const content = document.querySelector('.header-content');
+        const content = document.querySelector('.container');
         if (!content) return;
         pageTitle = el('div', 'jf-page-title');
-        content.insertBefore(pageTitle, content.firstChild);
+        content.prepend(pageTitle);
     }
 
     // Use the poster as a blurred stand-in backdrop once the details page opens.
@@ -389,6 +419,24 @@
             toolButton('filter', 'Filter by genre', 'jf-ico-filter', openFilterMenu),
             toolButton('sort', 'Sort', 'jf-ico-sort', openSortMenu)
         );
+        const density = el('input', 'jf-density');
+        density.type = 'range';
+        density.min = '112';
+        density.max = '192';
+        density.step = '8';
+        density.value = '144';
+        density.title = 'Poster size';
+        density.setAttribute('aria-label', 'Poster size');
+        try { density.value = localStorage.getItem('bg-poster-width') || '144'; } catch {}
+        const setDensity = () => {
+            document.documentElement.style.setProperty('--bg-poster-size', `${density.value}px`);
+        };
+        setDensity();
+        density.addEventListener('input', setDensity);
+        density.addEventListener('change', () => {
+            try { localStorage.setItem('bg-poster-width', density.value); } catch {}
+        });
+        toolbar.appendChild(density);
         content.appendChild(toolbar);
         document.addEventListener('click', closeMenu);
         document.addEventListener('keydown', event => {
