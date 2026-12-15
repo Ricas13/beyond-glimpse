@@ -22,6 +22,7 @@
     let apiRetryCount = 0;
     let apiHasMore = false;
     let apiNextOffset = 0;
+    const apiItemIds = new Set();
     let apiSearch = '';
     let apiActiveType = 'movies';
 
@@ -380,6 +381,12 @@
     }
 
     function appendApiItems(type, items) {
+        items = items.filter(item => {
+            const id = String(item.id);
+            if (apiItemIds.has(id)) return false;
+            apiItemIds.add(id);
+            return true;
+        });
         const data = currentDataArray(type);
         data.push(...items);
         const { loading, grid, noResults } = contentParts(type);
@@ -480,6 +487,7 @@
         apiLoading = false;
         apiHasMore = true;
         apiNextOffset = 0;
+        apiItemIds.clear();
         apiSearch = String(searchTerm || '').trim();
         apiActiveType = activeTabType();
         replaceCurrentData(apiActiveType, []);

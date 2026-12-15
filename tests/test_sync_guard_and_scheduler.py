@@ -91,6 +91,21 @@ class DeliberateRemovalTests(unittest.TestCase):
 
 
 class BootstrapStateTests(unittest.TestCase):
+    def test_inventory_ignores_virtual_items_even_when_jellyfin_returns_them(self):
+        class InventoryClient:
+            def get_json(self, path, params):
+                if params["StartIndex"]:
+                    return {"Items": []}
+                return {"Items": [
+                    {"Id": "placeholder", "LocationType": "Virtual"},
+                    {"Id": "stream", "LocationType": "Remote"},
+                    {"Id": "local", "LocationType": "FileSystem"},
+                ]}
+
+        library = {"id": "a", "name": "TV", "media_type": "tvshow"}
+        self.assertEqual(catalogue_sync.fetch_inventory_ids(InventoryClient(), "user", library),
+                         ["stream", "local"])
+
     def test_failed_partial_listing_preserves_previous_library_names(self):
         class PartialListingClient:
             def resolve_user_id(self, connection):

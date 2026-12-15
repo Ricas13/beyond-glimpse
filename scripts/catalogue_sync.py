@@ -15,6 +15,7 @@ import requests
 
 from catalogue_core import (
     JellyfinClient,
+    catalogue_item_is_virtual,
     delete_items,
     get_meta,
     light_item_from_api,
@@ -29,6 +30,7 @@ DEFAULT_DELTA_PAGE_SIZE = 500
 DEFAULT_ID_PAGE_SIZE = 2000
 DEFAULT_ID_DETAIL_BATCH = 200
 DEFAULT_RECONCILE_HOURS = 24
+INVENTORY_POLICY = "present-items-v1"
 DEFAULT_OVERLAP_SECONDS = 300
 MIN_LIGHT_PAGE_SIZE = 100
 LOCK_PATH = Path("/app/state/jellyfin/catalogue-v2.lock")
@@ -318,6 +320,7 @@ def bootstrap(client, connection, *, reason="initial bootstrap"):
         set_meta(connection, "bootstrap_complete", "1")
         set_meta(connection, "watermark", sync_server_time)
         set_meta(connection, "last_reconcile", int(time.time()))
+        set_meta(connection, "inventory_policy", INVENTORY_POLICY)
         set_meta(connection, "last_bootstrap", int(time.time()))
         set_meta(connection, "sync_state", "ready")
         set_meta(connection, "sync_updated_at", int(time.time()))
@@ -389,6 +392,8 @@ def fetch_inventory_ids(client, user_id, library):
             "Limit": limit,
             "Recursive": "true",
             "IncludeItemTypes": include_type,
+            "Fields": "LocationType",
+            "ExcludeLocationTypes": "Virtual",
             "EnableTotalRecordCount": "false",
             "EnableImages": "false",
             "EnableUserData": "false",
@@ -400,7 +405,7 @@ def fetch_inventory_ids(client, user_id, library):
             break
         for item in items:
             item_id = item.get("Id")
-            if item_id:
+            if item_id and not catalogue_item_is_virtual(item):
                 ids.append(str(item_id))
         start_index += len(items)
     return ids
@@ -485,6 +490,7 @@ def reconcile(client, connection, user_id, libraries, generation):
         persist_libraries(connection, libraries)
         prune_expired_caches(connection)
         set_meta(connection, "last_reconcile", int(time.time()))
+        set_meta(connection, "inventory_policy", INVENTORY_POLICY)
         set_meta(connection, "last_reconcile_ids", total_seen)
         connection.commit()
     except Exception:
@@ -537,7 +543,8 @@ def incremental(client, connection):
 
     reconcile_hours = max(1, int(os.environ.get("RECONCILE_INTERVAL_HOURS", DEFAULT_RECONCILE_HOURS)))
     last_reconcile = int(get_meta(connection, "last_reconcile", "0") or 0)
-    if int(time.time()) - last_reconcile >= reconcile_hours * 3600:
+    if (get_meta(connection, "inventory_policy") != INVENTORY_POLICY
+            or int(time.time()) - last_reconcile >= reconcile_hours * 3600):
         reconcile(client, connection, user_id, libraries, generation)
 
     set_sync_state(connection, "ready", sync_reason="incremental complete")

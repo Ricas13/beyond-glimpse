@@ -1,15 +1,15 @@
 // Beyond Glimpse service worker: cache the tiny application shell only.
 // Catalogue API responses and media artwork deliberately stay out of Cache Storage.
 
-const CACHE_NAME = 'beyond-glimpse-shell-v23';
+const CACHE_NAME = 'beyond-glimpse-shell-v24';
 const SHELL_ASSETS = [
     '/manifest.json',
     '/offline.html',
-    '/large-library.js?v=10',
+    '/large-library.js?v=11',
     '/library-browse.js?v=5',
     '/tv-episodes.js?v=3',
     '/startup-status.js?v=3',
-    '/jellyfin-ui.js?v=9',
+    '/jellyfin-ui.js?v=10',
     '/jellyfin-ui.css?v=7'
 ];
 

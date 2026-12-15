@@ -51,7 +51,7 @@ class JellyfinUiAssetTests(unittest.TestCase):
 
     def test_service_worker_precaches_the_assets(self):
         sw = (ROOT / "web" / "sw.js").read_text(encoding="utf-8")
-        self.assertIn("/jellyfin-ui.js?v=9", sw)
+        self.assertIn("/jellyfin-ui.js?v=10", sw)
         self.assertIn("/jellyfin-ui.css?v=7", sw)
 
     def test_sort_query_honours_the_selected_direction(self):
@@ -139,11 +139,10 @@ class JellyfinUiAssetTests(unittest.TestCase):
         self.assertRegex(css, r"\.jf-livetab \{\s*display: flex;\s*order: 4;")
         self.assertNotIn("jf-live-available", css)
 
-    def test_selected_library_can_toggle_back_to_full_catalogue(self):
+    def test_selecting_the_same_library_keeps_it_selected(self):
         source = (ROOT / "web" / "jellyfin-ui.js").read_text(encoding="utf-8")
-        self.assertIn("isSelected ? '' : library.id", source)
-        self.assertIn("selectedHere ? '' : library.id", source)
-        self.assertIn("Show all ${library.entry.label.toLowerCase()}", source)
+        self.assertEqual(source.count("window.__beyondGlimpseSelectLibrary(library.entry.type, library.id, library.name)"), 2)
+        self.assertIn("window.__beyondGlimpseSelectLibrary(entry.type, '', '')", source)
         # The original library picker retains its explicit All choice for tablets.
         picker = (ROOT / "web" / "library-browse.js").read_text(encoding="utf-8")
         self.assertIn("option(type, '', `All ${labelFor(type)}`", picker)
