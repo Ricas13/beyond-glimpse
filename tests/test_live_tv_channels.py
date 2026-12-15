@@ -108,6 +108,18 @@ class LiveTvChannelTests(unittest.TestCase):
         self.assertTrue(sent["available"])
         self.assertEqual(sent["total"], 1)
 
+    def test_cold_failure_is_pending_and_retried_after_short_delay(self):
+        self.use(FakeJellyfin(error=requests.ConnectionError("starting")))
+        with patch.object(service.time, "time", return_value=1000):
+            sent = self.call()
+            self.assertTrue(sent["payload"]["pending"])
+            self.assertEqual(sent["cache_control"], "no-store")
+        self.use(FakeJellyfin([raw(1, "A", "1"), raw(1, "A", "1")]))
+        with patch.object(service.time, "time", return_value=1006):
+            payload = self.call()["payload"]
+        self.assertFalse(payload["pending"])
+        self.assertEqual(payload["total"], 1)
+
     def test_access_revocation_clears_previous_public_channel_list(self):
         self.use(FakeJellyfin([raw(1, "Private", "1")]))
         self.assertTrue(self.call()["payload"]["available"])

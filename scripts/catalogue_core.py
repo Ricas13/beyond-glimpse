@@ -16,7 +16,7 @@ from urllib3.util.retry import Retry
 APP_NAME = "Beyond Glimpse"
 APP_VERSION = "2.0.0"
 DEFAULT_DB_PATH = "/app/state/jellyfin/catalogue-v2.db"
-LIGHT_FIELDS = "DateCreated,Genres"
+LIGHT_FIELDS = "DateCreated,Genres,LocationType"
 DETAIL_FIELDS = (
     "Overview,Genres,People,Studios,RunTimeTicks,RecursiveItemCount,"
     "ChildCount,Taglines,PremiereDate,OfficialRating,CommunityRating,DateCreated"
@@ -137,9 +137,13 @@ def set_meta(connection, key, value):
     )
 
 
+def catalogue_item_is_virtual(item):
+    return str(item.get("LocationType") or "").strip().casefold() == "virtual"
+
+
 def light_item_from_api(item, library_id, media_type, generation):
     item_id = str(item.get("Id") or "")
-    if not item_id:
+    if not item_id or catalogue_item_is_virtual(item):
         return None
     genres = [str(value) for value in (item.get("Genres") or []) if value]
     poster_tag = (item.get("ImageTags") or {}).get("Primary")
@@ -381,6 +385,7 @@ class JellyfinClient:
             "Limit": int(limit),
             "Recursive": "true",
             "Fields": LIGHT_FIELDS,
+            "ExcludeLocationTypes": "Virtual",
             "EnableTotalRecordCount": "false",
             "EnableUserData": "false",
             "EnableImages": "true",

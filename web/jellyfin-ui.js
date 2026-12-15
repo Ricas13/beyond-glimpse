@@ -22,7 +22,7 @@
     let drawerPreference;
     let pageTitle = null;
     let livePanel = null;
-    const live = { open: false, query: '', offset: 0, hasMore: false, loading: false, total: 0, generation: 0, observer: null, controller: null, progressTimer: null, searchTimer: null };
+    const live = { open: false, query: '', offset: 0, hasMore: false, loading: false, total: 0, generation: 0, observer: null, controller: null, progressTimer: null, searchTimer: null, retryTimer: null, retries: 0 };
 
     // Libraries are ordered by how their names are prefixed: libraries with no
     // leading "_" come first, then "_" libraries, then "__" libraries (each extra
@@ -148,17 +148,11 @@
                     state.selected[library.entry.type] === library.id;
                 const item = navItem(library.entry.icon, library.name, library.count, () => {
                     if (typeof window.__beyondGlimpseSelectLibrary === 'function') {
-                        // With the two "All" drawer entries removed, a second
-                        // click on the selected library restores the full list.
-                        window.__beyondGlimpseSelectLibrary(
-                            library.entry.type, isSelected ? '' : library.id,
-                            isSelected ? '' : library.name
-                        );
+                        window.__beyondGlimpseSelectLibrary(library.entry.type, library.id, library.name);
                     }
                     if (!wideLayout.matches) setDrawer(false);
                 }, `lib-${library.id}`);
                 item.classList.toggle('active', isSelected);
-                if (isSelected) item.title = `Show all ${library.entry.label.toLowerCase()}`;
                 scroll.appendChild(item);
             }
         }
@@ -195,13 +189,8 @@
             item.append(el('span', `jf-ico ${library.entry.icon}`), el('span', 'jf-mlib-name', library.name),
                 el('span', 'jf-mlib-count', Number(library.count || 0).toLocaleString()));
             item.addEventListener('click', () => {
-                const selectedHere = !live.open && current === library.entry.tab &&
-                    state.selected[library.entry.type] === library.id;
                 if (typeof window.__beyondGlimpseSelectLibrary === 'function') {
-                    window.__beyondGlimpseSelectLibrary(
-                        library.entry.type, selectedHere ? '' : library.id,
-                        selectedHere ? '' : library.name
-                    );
+                    window.__beyondGlimpseSelectLibrary(library.entry.type, library.id, library.name);
                 }
                 if (live.open) closeLive();
                 menu.classList.remove('open');
@@ -553,7 +542,7 @@
     }
 
     async function loadLivePage(generation) {
-        if (live.loading || !live.hasMore || generation !== live.generation) return;
+        if (live.loading || live.retryTimer || !live.hasMore || generation !== live.generation) return;
         live.loading = true;
         const controller = new AbortController();
         live.controller = controller;
@@ -565,6 +554,11 @@
             if (!response.ok) throw new Error(`HTTP ${response.status}`);
             const payload = await response.json();
             if (generation !== live.generation || !live.open) return;
+            if (payload.pending) {
+                retryLivePage(generation);
+                return;
+            }
+            live.retries = 0;
             const channels = Array.isArray(payload.channels) ? payload.channels : [];
             const fragment = document.createDocumentFragment();
             channels.forEach(channel => fragment.appendChild(channelCard(channel)));
@@ -585,9 +579,7 @@
         } catch (error) {
             if (generation !== live.generation || !live.open || error.name === 'AbortError') return;
             console.warn('Could not load Live TV channels:', error);
-            live.hasMore = false;
-            empty.hidden = false;
-            empty.textContent = 'Channels are temporarily unavailable.';
+            retryLivePage(generation);
         } finally {
             if (generation === live.generation) {
                 live.loading = false;
@@ -596,7 +588,33 @@
         }
     }
 
+    function retryLivePage(generation) {
+        const { empty } = livePanel._parts;
+        empty.hidden = false;
+        if (live.retries >= 7) {
+            live.hasMore = false;
+            const retry = el('button', 'jf-tool', 'Retry');
+            retry.type = 'button';
+            retry.addEventListener('click', () => {
+                live.retries = 0;
+                live.hasMore = true;
+                loadLivePage(generation);
+            });
+            empty.replaceChildren('Channels are temporarily unavailable. ', retry);
+            return;
+        }
+        empty.textContent = live.offset ? 'Loading more channels…' : 'Loading channels from Jellyfin…';
+        const delay = Math.min(15_000, 2000 * 2 ** live.retries++);
+        live.retryTimer = setTimeout(() => {
+            live.retryTimer = null;
+            loadLivePage(generation);
+        }, delay);
+    }
+
     function resetLive() {
+        clearTimeout(live.retryTimer);
+        live.retryTimer = null;
+        live.retries = 0;
         if (live.controller) live.controller.abort();
         live.controller = null;
         live.generation += 1;
@@ -604,7 +622,9 @@
         live.hasMore = true;
         live.loading = false;
         livePanel._parts.grid.replaceChildren();
-        livePanel._parts.empty.hidden = true;
+        livePanel._parts.count.textContent = '';
+        livePanel._parts.empty.hidden = false;
+        livePanel._parts.empty.textContent = 'Loading channels from Jellyfin…';
         loadLivePage(live.generation);
     }
 
@@ -640,6 +660,8 @@
     function closeLive() {
         if (!live.open) return;
         live.open = false;
+        clearTimeout(live.retryTimer);
+        live.retryTimer = null;
         clearTimeout(live.searchTimer);
         live.searchTimer = null;
         live.generation += 1;

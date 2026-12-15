@@ -28,6 +28,7 @@ MAX_PAGE_SIZE = 120
 DEFAULT_PAGE_SIZE = 60
 DETAIL_TTL_SECONDS = max(300, int(os.environ.get("DETAIL_CACHE_TTL_SECONDS", str(7 * 86400))))
 CHANNEL_CACHE_TTL_SECONDS = max(15, int(os.environ.get("CHANNEL_CACHE_TTL_SECONDS", "60")))
+CHANNEL_RETRY_SECONDS = 5
 MAX_CHANNELS = 20000
 EPISODE_CACHE_TTL_SECONDS = max(300, int(os.environ.get("EPISODE_CACHE_TTL_SECONDS", str(6 * 3600))))
 POSTER_WIDTH = max(64, min(1000, int(os.environ.get("POSTER_PROXY_MAX_WIDTH", "320"))))
@@ -848,27 +849,37 @@ class CatalogueHandler(BaseHTTPRequestHandler):
         """
         now = int(time.time())
         cache = cls.channel_cache
-        if cls.jellyfin is None or now - int(cache["fetched_at"]) < CHANNEL_CACHE_TTL_SECONDS:
+        ttl = CHANNEL_RETRY_SECONDS if cache.get("transient") else CHANNEL_CACHE_TTL_SECONDS
+        if cls.jellyfin is None or now - int(cache["fetched_at"]) < ttl:
             return cache
         if not cls.channel_lock.acquire(blocking=False):
-            return cls.channel_cache
+            return dict(cache, transient=True) if not cache["fetched_at"] else cache
+        if isinstance(cls.jellyfin, JellyfinClient):
+            def refresh():
+                client = JellyfinClient(url=cls.jellyfin.url, token=cls.jellyfin.token,
+                                        timeout=cls.jellyfin.timeout)
+                with client.session:
+                    cls.refresh_channels(cache, client)
+
+            threading.Thread(target=refresh, daemon=True).start()
+            return dict(cache, transient=True) if not cache["fetched_at"] else cache
+        return cls.refresh_channels(cache, cls.jellyfin)
+
+    @classmethod
+    def refresh_channels(cls, cache, client):
         try:
-            now = int(time.time())
-            cache = cls.channel_cache
-            if now - int(cache["fetched_at"]) < CHANNEL_CACHE_TTL_SECONDS:
-                return cache
             try:
                 connection = open_db(initialize=False)
                 try:
-                    user_id = cls.jellyfin.resolve_user_id(connection)
+                    user_id = client.resolve_user_id(connection)
                 finally:
                     connection.close()
-                channels, offset = [], 0
+                channels, offset = {}, 0
                 # Bound the number of upstream rows, including invalid entries.
                 # This also prevents servers that report inconsistent totals
                 # from keeping a request worker busy indefinitely.
                 while offset < MAX_CHANNELS:
-                    data = cls.jellyfin.get_json(
+                    data = client.get_json(
                         "/LiveTv/Channels",
                         params={
                             "UserId": user_id,
@@ -881,7 +892,7 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                             "Limit": min(1000, MAX_CHANNELS - offset),
                         },
                     )
-                    items = data.get("Items") or []
+                    items = data.get("Items")
                     if not isinstance(items, list):
                         raise ValueError("Jellyfin returned an invalid channel page")
                     if not items:
@@ -889,12 +900,12 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                     for item in items[:MAX_CHANNELS - offset]:
                         channel = channel_from_api(item)
                         if channel is not None:
-                            channels.append(channel)
+                            channels[channel["id"]] = channel
                     offset += min(len(items), MAX_CHANNELS - offset)
                     total = data.get("TotalRecordCount")
                     if isinstance(total, int) and offset >= total:
                         break
-                channels.sort(key=lambda c: (parse_channel_number(c["number"]), c["name"].casefold()))
+                channels = sorted(channels.values(), key=lambda c: (parse_channel_number(c["number"]), c["name"].casefold()))
                 cls.channel_cache = {"fetched_at": int(time.time()), "channels": channels, "available": bool(channels)}
             except (requests.RequestException, RuntimeError, ValueError, TypeError, AttributeError, KeyError) as exc:
                 print(f"catalogue-api live TV channels unavailable: {exc}", flush=True)
@@ -911,6 +922,7 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                         "fetched_at": int(time.time()),
                         "channels": cache["channels"],
                         "available": cache["available"],
+                        "transient": True,
                     }
             return cls.channel_cache
         finally:
@@ -926,6 +938,7 @@ class CatalogueHandler(BaseHTTPRequestHandler):
         kind = ((query.get("kind") or [""])[0] or "").strip().lower()
 
         cache = self.load_channels()
+        pending = bool(cache.get("transient") and not cache["available"])
         channels = cache["channels"]
         if kind in {"tv", "radio"}:
             channels = [c for c in channels if c["kind"] == kind]
@@ -937,6 +950,7 @@ class CatalogueHandler(BaseHTTPRequestHandler):
             200,
             {
                 "available": bool(cache["available"]),
+                "pending": pending,
                 "total": len(channels),
                 "offset": offset,
                 "limit": limit,
@@ -954,7 +968,7 @@ class CatalogueHandler(BaseHTTPRequestHandler):
                     for c in page
                 ],
             },
-            cache_control="private, max-age=15",
+            cache_control="no-store" if pending else "private, max-age=15",
         )
 
     def handle_channel_logo(self, path):
@@ -1059,6 +1073,7 @@ def main():
         CatalogueHandler.jellyfin = None
         state = "without Jellyfin upstream"
     server = BoundedCatalogueServer((HOST, PORT), CatalogueHandler)
+    CatalogueHandler.load_channels()
     print(f"Catalogue API listening on http://{HOST}:{PORT} ({state})", flush=True)
     try:
         server.serve_forever(poll_interval=0.5)
